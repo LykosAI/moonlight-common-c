@@ -140,6 +140,8 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_SET_MOTION_EVENT 10
 #define IDX_SET_RGB_LED 11
 #define IDX_DS_ADAPTIVE_TRIGGERS 12
+#define IDX_CURSOR_SHAPE 13
+#define IDX_CURSOR_POSITION 14
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -214,6 +216,8 @@ static const short packetTypesGen7Enc[] = {
     0x5501, // Set motion event (Sunshine protocol extension)
     0x5502, // Set RGB LED (Sunshine protocol extension)
     0x5503, // Set Adaptive Triggers (Sunshine protocol extension)
+    0x5509, // Cursor shape (Sunshine protocol extension)
+    0x5700, // Cursor position (Sunshine protocol extension)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -294,6 +298,20 @@ static short* payloadLengths;
 static char**preconstructedPayloads;
 static bool supportsIdrFrameRequest;
 
+// Host cursor state, only touched by the control receive thread
+#define CURSOR_SHAPE_HEADER_SIZE 28
+#define CURSOR_SHAPE_MAX_DIMENSION 512
+#define CURSOR_POSITION_PAYLOAD_SIZE 24
+static bool hostCursorEnabled;
+static struct {
+    uint32_t shapeId;
+    uint32_t totalSize;
+    uint32_t received;
+    uint8_t* pixels;
+} cursorShapeAssembly;
+static bool cursorPositionSeqValid;
+static uint32_t lastCursorPositionSeq;
+
 #define LOSS_REPORT_INTERVAL_MS 50
 #define PERIODIC_PING_INTERVAL_MS 100
 
@@ -356,6 +374,10 @@ int initializeControlStream(void) {
     decryptionCtx = PltCreateCryptoContext();
     hdrEnabled = false;
     memset(&hdrMetadata, 0, sizeof(hdrMetadata));
+    // The Gen7Enc packet table is the only one with the cursor message types
+    hostCursorEnabled = encryptedControlStream && HOST_CURSOR_NEGOTIATED();
+    memset(&cursorShapeAssembly, 0, sizeof(cursorShapeAssembly));
+    cursorPositionSeqValid = false;
 
     return 0;
 }
@@ -379,8 +401,101 @@ void destroyControlStream(void) {
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&referenceFrameControlQueue));
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&frameFecStatusQueue));
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&asyncCallbackQueue));
+    free(cursorShapeAssembly.pixels);
+    cursorShapeAssembly.pixels = NULL;
 
     PltDeleteMutex(&enetMutex);
+}
+
+// Reassembles a chunked cursor shape (layout in Sunshine's docs/cursor-protocol.md).
+// Chunks of one shape arrive in order on CTRL_CHANNEL_CURSOR_SHAPE.
+static void handleCursorShape(PBYTE_BUFFER bb) {
+    uint8_t version, flags;
+    uint16_t headerSize, width, height, hotspotX, hotspotY, chunkSize, pixelFormat;
+    uint32_t shapeId, totalSize, offset;
+
+    if (!BbGet8(bb, &version) || !BbGet8(bb, &flags) || !BbGet16(bb, &headerSize) ||
+        !BbGet32(bb, &shapeId) || !BbGet16(bb, &width) || !BbGet16(bb, &height) ||
+        !BbGet16(bb, &hotspotX) || !BbGet16(bb, &hotspotY) || !BbGet32(bb, &totalSize) ||
+        !BbGet32(bb, &offset) || !BbGet16(bb, &chunkSize) || !BbGet16(bb, &pixelFormat) ||
+        headerSize < CURSOR_SHAPE_HEADER_SIZE || !BbAdvanceBuffer(bb, headerSize - CURSOR_SHAPE_HEADER_SIZE)) {
+        Limelog("Discarding runt cursor shape message\n");
+        return;
+    }
+
+    // Version 1 with pixel format 0 (BGRA, straight alpha) is the only layout defined.
+    // A message without the shape flag carries no pixels.
+    if (version != 1 || pixelFormat != 0 || !(flags & 0x01)) {
+        return;
+    }
+    if (width == 0 || height == 0 || width > CURSOR_SHAPE_MAX_DIMENSION || height > CURSOR_SHAPE_MAX_DIMENSION ||
+        totalSize != (uint32_t)width * height * 4 || chunkSize > totalSize - offset || offset > totalSize) {
+        Limelog("Discarding invalid cursor shape %u: %ux%u, %u bytes at %u\n", shapeId, width, height, chunkSize, offset);
+        return;
+    }
+
+    if (offset == 0) {
+        free(cursorShapeAssembly.pixels);
+        cursorShapeAssembly.pixels = malloc(totalSize);
+        if (cursorShapeAssembly.pixels == NULL) {
+            return;
+        }
+        cursorShapeAssembly.shapeId = shapeId;
+        cursorShapeAssembly.totalSize = totalSize;
+        cursorShapeAssembly.received = 0;
+    }
+    else if (cursorShapeAssembly.pixels == NULL || cursorShapeAssembly.shapeId != shapeId ||
+             cursorShapeAssembly.totalSize != totalSize || cursorShapeAssembly.received != offset) {
+        Limelog("Discarding out of order cursor shape chunk %u at %u\n", shapeId, offset);
+        return;
+    }
+
+    if (!BbGetBytes(bb, cursorShapeAssembly.pixels + offset, chunkSize)) {
+        Limelog("Discarding truncated cursor shape chunk %u at %u\n", shapeId, offset);
+        free(cursorShapeAssembly.pixels);
+        cursorShapeAssembly.pixels = NULL;
+        return;
+    }
+    cursorShapeAssembly.received += chunkSize;
+
+    if (cursorShapeAssembly.received == totalSize) {
+        ListenerCallbacks.setCursorShape(shapeId, width, height, (int16_t)hotspotX, (int16_t)hotspotY, cursorShapeAssembly.pixels);
+        free(cursorShapeAssembly.pixels);
+        cursorShapeAssembly.pixels = NULL;
+    }
+}
+
+static void handleCursorPosition(PBYTE_BUFFER bb) {
+    uint8_t version, flags;
+    uint16_t bitmapScale, frameWidth, frameHeight;
+    uint32_t shapeId, seq, x, y;
+    HOST_CURSOR_POSITION position;
+
+    if (!BbGet8(bb, &version) || !BbGet8(bb, &flags) || !BbGet16(bb, &bitmapScale) ||
+        !BbGet32(bb, &shapeId) || !BbGet32(bb, &seq) || !BbGet32(bb, &x) || !BbGet32(bb, &y) ||
+        !BbGet16(bb, &frameWidth) || !BbGet16(bb, &frameHeight)) {
+        Limelog("Discarding runt cursor position message\n");
+        return;
+    }
+    if (version != 1) {
+        return;
+    }
+
+    // Unreliable delivery can reorder updates; only the newest one counts
+    if (cursorPositionSeqValid && !isBefore32(lastCursorPositionSeq, seq)) {
+        return;
+    }
+    cursorPositionSeqValid = true;
+    lastCursorPositionSeq = seq;
+
+    position.visible = (flags & 0x01) != 0;
+    position.shapeId = shapeId;
+    position.x = (int32_t)x;
+    position.y = (int32_t)y;
+    position.frameWidth = frameWidth;
+    position.frameHeight = frameHeight;
+    position.bitmapScale = bitmapScale / 4096.0f;
+    ListenerCallbacks.setCursorPosition(&position);
 }
 
 static void queueFrameInvalidationTuple(uint32_t startFrame, uint32_t endFrame) {
@@ -1295,6 +1410,18 @@ static void controlReceiveThreadFunc(void* context) {
             // Process client callbacks in a separate thread
             if (needsAsyncCallback(ctlHdr->type)) {
                 queueAsyncCallback(ctlHdr, packetLength);
+            }
+            // Cursor updates arrive at pointer rate, so they are handled here instead of queued
+            else if (hostCursorEnabled && (ctlHdr->type == packetTypes[IDX_CURSOR_SHAPE] || ctlHdr->type == packetTypes[IDX_CURSOR_POSITION])) {
+                BYTE_BUFFER bb;
+
+                BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
+                if (ctlHdr->type == packetTypes[IDX_CURSOR_SHAPE]) {
+                    handleCursorShape(&bb);
+                }
+                else {
+                    handleCursorPosition(&bb);
+                }
             }
             else if (ctlHdr->type == packetTypes[IDX_TERMINATION]) {
                 BYTE_BUFFER bb;

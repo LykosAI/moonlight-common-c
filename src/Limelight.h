@@ -100,6 +100,13 @@ typedef struct _STREAM_CONFIGURATION {
     // in /launch and /resume requests.
     char remoteInputAesKey[16];
     char remoteInputAesIv[16];
+
+    // Requests the host's cursor as separate shape and position updates instead of
+    // drawing it into the video. This only takes effect if the host supports it,
+    // which LiGetHostFeatureFlags() reports as LI_FF_HOST_CURSOR once the connection
+    // has started. The updates arrive through the setCursorShape and setCursorPosition
+    // callbacks. This is a Sunshine protocol extension.
+    bool hostCursor;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 // Use this function to zero the stream configuration when allocated on the stack or heap
@@ -483,6 +490,48 @@ typedef void(*ConnListenerSetAdaptiveTriggers)(uint16_t controllerNumber, uint8_
 // This callback is invoked to set a controller's RGB LED (if present).
 typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b);
 
+// This callback is invoked when the host's cursor takes a shape the client has not seen
+// on this connection (STREAM_CONFIGURATION.hostCursor streams only). Cache the shape by
+// shapeId: later position updates refer to it, and the host does not send it again.
+//
+// pixels holds width * height pixels, top row first, with no row padding. Each pixel is
+// 4 bytes in B, G, R, A order with straight (not premultiplied) alpha, so a pixel read
+// as a little-endian uint32_t is 0xAARRGGBB. pixels is only valid during the callback.
+//
+// The hotspot is the pixel that sits at the pointer position. The shape is in the host's
+// capture pixels; HOST_CURSOR_POSITION.bitmapScale converts it to video pixels.
+//
+// This callback runs on the control stream's receive thread; return quickly.
+typedef void(*ConnListenerSetCursorShape)(uint32_t shapeId, uint16_t width, uint16_t height, int16_t hotspotX, int16_t hotspotY, const uint8_t* pixels);
+
+typedef struct _HOST_CURSOR_POSITION {
+    // False when the cursor is hidden or outside the streamed display
+    bool visible;
+
+    // Shape to draw, from ConnListenerSetCursorShape, or 0 before the host has one
+    uint32_t shapeId;
+
+    // Hotspot position in video pixels of the encoded frame (frameWidth x frameHeight),
+    // including any letterbox the host added. It can lie outside the frame.
+    int32_t x;
+    int32_t y;
+    uint16_t frameWidth;
+    uint16_t frameHeight;
+
+    // Video pixels per shape pixel: draw the shape at width * bitmapScale and offset it
+    // by hotspot * bitmapScale, so it matches the size it would have in the video.
+    float bitmapScale;
+} HOST_CURSOR_POSITION, *PHOST_CURSOR_POSITION;
+
+// This callback is invoked when the host's cursor moves, changes shape or visibility
+// (STREAM_CONFIGURATION.hostCursor streams only). Updates are sent unreliably and stale
+// ones are dropped, so each call is the latest known state; position is only valid
+// during the callback.
+//
+// This callback runs on the control stream's receive thread at up to the host's cursor
+// update rate; return quickly.
+typedef void(*ConnListenerSetCursorPosition)(const HOST_CURSOR_POSITION* position);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -497,6 +546,8 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
+    ConnListenerSetCursorShape setCursorShape;
+    ConnListenerSetCursorPosition setCursorPosition;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1011,6 +1062,7 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_HOST_CURSOR             0x10000 // Cursor shape and position updates (STREAM_CONFIGURATION.hostCursor)
 uint32_t LiGetHostFeatureFlags(void);
 
 #ifdef __cplusplus
