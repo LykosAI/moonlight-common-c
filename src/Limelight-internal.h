@@ -60,6 +60,8 @@ extern uint32_t EncryptionFeaturesEnabled;
 #define CTRL_CHANNEL_MOUSE        0x03
 #define CTRL_CHANNEL_PEN          0x04
 #define CTRL_CHANNEL_TOUCH        0x05
+#define CTRL_CHANNEL_CURSOR_POSITION 0x07 // Host to client, unreliable
+#define CTRL_CHANNEL_CURSOR_SHAPE 0x08 // Host to client
 #define CTRL_CHANNEL_GAMEPAD_BASE 0x10 // 0x10 to 0x1F by controller index
 #define CTRL_CHANNEL_SENSOR_BASE  0x20 // 0x20 to 0x2F by controller index
 #define CTRL_CHANNEL_COUNT        0x30
@@ -86,6 +88,10 @@ extern uint32_t EncryptionFeaturesEnabled;
 // Client feature flags for x-ml-general.featureFlags SDP attribute
 #define ML_FF_FEC_STATUS 0x01 // Client sends SS_FRAME_FEC_STATUS for frame losses
 #define ML_FF_SESSION_ID_V1 0x02 // Client supports X-SS-Ping-Payload and X-SS-Connect-Data
+#define ML_FF_HOST_CURSOR 0x10000 // Client draws the host's cursor from shape and position updates
+
+// The client asked for the host cursor and the host advertised it
+#define HOST_CURSOR_NEGOTIATED() (StreamConfig.hostCursor && (SunshineFeatureFlags & LI_FF_HOST_CURSOR))
 
 #define UDP_RECV_POLL_TIMEOUT_MS 100
 
